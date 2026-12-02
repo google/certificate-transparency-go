@@ -533,3 +533,131 @@ func TestCancelledContext(t *testing.T) {
 		t.Errorf("PostAndParseWithRetry() = (_,_,%v), want %q", err, context.Canceled)
 	}
 }
+
+func TestResponseBodyLimit(t *testing.T) {
+	const limit = 128
+	dataLen := limit - len(`{"tree_size":11,"timestamp":99,"data":""}`)
+	validAtLimit := fmt.Sprintf(`{"tree_size":11,"timestamp":99,"data":"%s"}`, strings.Repeat("a", dataLen))
+	if len(validAtLimit) != limit {
+		t.Fatalf("len(validAtLimit) = %d, want %d", len(validAtLimit), limit)
+	}
+	overLimit := validAtLimit + " "
+
+	for _, test := range []struct {
+		desc        string
+		handler     http.HandlerFunc
+		wantErr     string
+		want        TestStruct
+		checkRspErr bool
+	}{
+		{
+			desc: "exact limit",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				if _, err := w.Write([]byte(validAtLimit)); err != nil {
+					t.Errorf("Write failed: %v", err)
+				}
+			},
+			want: TestStruct{TreeSize: 11, Timestamp: 99, Data: strings.Repeat("a", dataLen)},
+		},
+		{
+			desc: "exceeds limit with Content-Length",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", strconv.Itoa(len(overLimit)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(overLimit))
+			},
+			wantErr:     "exceeds limit",
+			checkRspErr: true,
+		},
+		{
+			desc: "exceeds limit without Content-Length",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+				_, _ = w.Write([]byte(overLimit))
+			},
+			wantErr:     "exceeded limit",
+			checkRspErr: true,
+		},
+		{
+			desc: "streaming unbounded body",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				flusher, _ := w.(http.Flusher)
+				chunk := make([]byte, 1024)
+				for i := range chunk {
+					chunk[i] = '0'
+				}
+				for range 1024 {
+					if r.Context().Err() != nil {
+						return
+					}
+					if _, err := w.Write(chunk); err != nil {
+						return
+					}
+					if flusher != nil {
+						flusher.Flush()
+					}
+				}
+			},
+			wantErr:     "exceeded limit",
+			checkRspErr: true,
+		},
+	} {
+		t.Run(test.desc, func(t *testing.T) {
+			ts := httptest.NewServer(test.handler)
+			defer ts.Close()
+
+			logClient, err := New(ts.URL, ts.Client(), Options{})
+			if err != nil {
+				t.Fatalf("New() failed: %v", err)
+			}
+			if logClient.maxResponseBodyBytes != defaultMaxResponseBodyBytes {
+				t.Fatalf("maxResponseBodyBytes = %d, want %d", logClient.maxResponseBodyBytes, defaultMaxResponseBodyBytes)
+			}
+			logClient.maxResponseBodyBytes = limit
+
+			for _, method := range []string{http.MethodGet, http.MethodPost} {
+				t.Run(method, func(t *testing.T) {
+					var got TestStruct
+					var err error
+					if method == http.MethodGet {
+						_, _, err = logClient.GetAndParse(context.Background(), "/test", nil, &got)
+					} else {
+						_, _, err = logClient.PostAndParse(context.Background(), "/test", nil, &got)
+					}
+					if test.wantErr != "" {
+						if err == nil {
+							t.Fatalf("%s returned nil error, want error containing %q", method, test.wantErr)
+						}
+						if !strings.Contains(err.Error(), test.wantErr) {
+							t.Errorf("%s error = %q, want containing %q", method, err.Error(), test.wantErr)
+						}
+						if test.checkRspErr {
+							var rspErr RspError
+							if !errors.As(err, &rspErr) {
+								t.Errorf("%s error type = %T, want RspError", method, err)
+							} else {
+								if rspErr.StatusCode != http.StatusOK {
+									t.Errorf("RspError.StatusCode = %d, want %d", rspErr.StatusCode, http.StatusOK)
+								}
+								if rspErr.Body != nil {
+									t.Errorf("RspError.Body len = %d, want nil", len(rspErr.Body))
+								}
+							}
+						}
+						return
+					}
+					if err != nil {
+						t.Fatalf("%s unexpected error: %v", method, err)
+					}
+					if !reflect.DeepEqual(got, test.want) {
+						t.Errorf("%s got = %+v, want %+v", method, got, test.want)
+					}
+				})
+			}
+		})
+	}
+}
