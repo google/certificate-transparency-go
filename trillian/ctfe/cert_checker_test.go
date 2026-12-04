@@ -15,10 +15,16 @@
 package ctfe
 
 import (
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
+	"math/big"
 	"strings"
 	"testing"
 	"time"
@@ -612,6 +618,444 @@ func TestCMPreIssuedCert(t *testing.T) {
 			}
 			for i, c := range chain {
 				t.Logf("chain[%d] = \n%s", i, x509util.CertificateToString(c))
+			}
+		})
+	}
+}
+
+func makeBitLenBigInt(bits int) *big.Int {
+	// Set both top bit (for exact bit length) and bit 0 (odd modulus).
+	n := new(big.Int).SetBit(new(big.Int), bits-1, 1)
+	return n.SetBit(n, 0, 1)
+}
+
+func TestCheckCertKeyAndSigAlgorithm(t *testing.T) {
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	edPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+
+	tests := []struct {
+		desc         string
+		cert         *x509.Certificate
+		capRSAParams bool
+		wantErr      bool
+	}{
+		{
+			desc: "valid-rsa-2048-capped",
+			cert: &x509.Certificate{
+				PublicKeyAlgorithm: x509.RSA,
+				PublicKey:          &rsa.PublicKey{N: makeBitLenBigInt(2048), E: 65537},
+				SignatureAlgorithm: x509.SHA256WithRSA,
+			},
+			capRSAParams: true,
+		},
+		{
+			desc: "valid-rsa-8192-boundary-capped",
+			cert: &x509.Certificate{
+				PublicKeyAlgorithm: x509.RSA,
+				PublicKey:          &rsa.PublicKey{N: makeBitLenBigInt(maxRSAKeyBits), E: maxRSAPubExp},
+				SignatureAlgorithm: x509.SHA256WithRSAPSS,
+			},
+			capRSAParams: true,
+		},
+		{
+			desc: "oversized-rsa-modulus-leaf-uncapped",
+			cert: &x509.Certificate{
+				PublicKeyAlgorithm: x509.RSA,
+				PublicKey:          &rsa.PublicKey{N: makeBitLenBigInt(maxRSAKeyBits + 1), E: 65537},
+				SignatureAlgorithm: x509.SHA256WithRSA,
+			},
+			capRSAParams: false,
+		},
+		{
+			desc: "oversized-rsa-modulus-ca-rejected",
+			cert: &x509.Certificate{
+				PublicKeyAlgorithm: x509.RSA,
+				PublicKey:          &rsa.PublicKey{N: makeBitLenBigInt(maxRSAKeyBits + 1), E: 65537},
+				SignatureAlgorithm: x509.SHA256WithRSA,
+			},
+			capRSAParams: true,
+			wantErr:      true,
+		},
+		{
+			desc: "oversized-rsa-exponent-leaf-uncapped",
+			cert: &x509.Certificate{
+				PublicKeyAlgorithm: x509.RSA,
+				PublicKey:          &rsa.PublicKey{N: makeBitLenBigInt(2048), E: maxRSAPubExp + 1},
+				SignatureAlgorithm: x509.SHA256WithRSA,
+			},
+			capRSAParams: false,
+		},
+		{
+			desc: "oversized-rsa-exponent-ca-rejected",
+			cert: &x509.Certificate{
+				PublicKeyAlgorithm: x509.RSA,
+				PublicKey:          &rsa.PublicKey{N: makeBitLenBigInt(2048), E: maxRSAPubExp + 1},
+				SignatureAlgorithm: x509.SHA256WithRSA,
+			},
+			capRSAParams: true,
+			wantErr:      true,
+		},
+		{
+			desc: "rsa-nil-modulus-rejected",
+			cert: &x509.Certificate{
+				PublicKeyAlgorithm: x509.RSA,
+				PublicKey:          &rsa.PublicKey{N: nil, E: 65537},
+				SignatureAlgorithm: x509.SHA256WithRSA,
+			},
+			capRSAParams: false,
+			wantErr:      true,
+		},
+		{
+			desc: "rsa-nonpositive-modulus-rejected",
+			cert: &x509.Certificate{
+				PublicKeyAlgorithm: x509.RSA,
+				PublicKey:          &rsa.PublicKey{N: big.NewInt(0), E: 65537},
+				SignatureAlgorithm: x509.SHA256WithRSA,
+			},
+			capRSAParams: false,
+			wantErr:      true,
+		},
+		{
+			desc: "rsa-typed-nil-key-rejected",
+			cert: &x509.Certificate{
+				PublicKeyAlgorithm: x509.RSA,
+				PublicKey:          (*rsa.PublicKey)(nil),
+				SignatureAlgorithm: x509.SHA256WithRSA,
+			},
+			capRSAParams: false,
+			wantErr:      true,
+		},
+		{
+			desc: "rsa-nonpositive-exponent-rejected",
+			cert: &x509.Certificate{
+				PublicKeyAlgorithm: x509.RSA,
+				PublicKey:          &rsa.PublicKey{N: makeBitLenBigInt(2048), E: 0},
+				SignatureAlgorithm: x509.SHA256WithRSA,
+			},
+			capRSAParams: false,
+			wantErr:      true,
+		},
+		{
+			desc: "valid-ecdsa",
+			cert: &x509.Certificate{
+				PublicKeyAlgorithm: x509.ECDSA,
+				PublicKey:          &ecKey.PublicKey,
+				SignatureAlgorithm: x509.ECDSAWithSHA256,
+			},
+			capRSAParams: true,
+		},
+		{
+			desc: "invalid-ecdsa-key-type",
+			cert: &x509.Certificate{
+				PublicKeyAlgorithm: x509.ECDSA,
+				PublicKey:          nil,
+				SignatureAlgorithm: x509.ECDSAWithSHA256,
+			},
+			capRSAParams: false,
+			wantErr:      true,
+		},
+		{
+			desc: "ecdsa-typed-nil-key-rejected",
+			cert: &x509.Certificate{
+				PublicKeyAlgorithm: x509.ECDSA,
+				PublicKey:          (*ecdsa.PublicKey)(nil),
+				SignatureAlgorithm: x509.ECDSAWithSHA256,
+			},
+			capRSAParams: false,
+			wantErr:      true,
+		},
+		{
+			desc: "unsupported-ed25519-pubkey",
+			cert: &x509.Certificate{
+				PublicKeyAlgorithm: x509.Ed25519,
+				PublicKey:          edPub,
+				SignatureAlgorithm: x509.SHA256WithRSA,
+			},
+			capRSAParams: false,
+			wantErr:      true,
+		},
+		{
+			desc: "unsupported-dsa-pubkey",
+			cert: &x509.Certificate{
+				PublicKeyAlgorithm: x509.DSA,
+				SignatureAlgorithm: x509.SHA256WithRSA,
+			},
+			capRSAParams: false,
+			wantErr:      true,
+		},
+		{
+			desc: "unsupported-rsaes-oaep-pubkey",
+			cert: &x509.Certificate{
+				PublicKeyAlgorithm: x509.RSAESOAEP,
+				PublicKey:          &rsa.PublicKey{N: makeBitLenBigInt(2048), E: 65537},
+				SignatureAlgorithm: x509.SHA256WithRSA,
+			},
+			capRSAParams: false,
+			wantErr:      true,
+		},
+		{
+			desc: "unknown-pubkey-algorithm",
+			cert: &x509.Certificate{
+				PublicKeyAlgorithm: x509.UnknownPublicKeyAlgorithm,
+				SignatureAlgorithm: x509.SHA256WithRSA,
+			},
+			capRSAParams: false,
+			wantErr:      true,
+		},
+		{
+			desc: "unsupported-ed25519-sigalg",
+			cert: &x509.Certificate{
+				PublicKeyAlgorithm: x509.ECDSA,
+				PublicKey:          &ecKey.PublicKey,
+				SignatureAlgorithm: x509.PureEd25519,
+			},
+			capRSAParams: false,
+			wantErr:      true,
+		},
+		{
+			desc: "unsupported-dsa-sigalg",
+			cert: &x509.Certificate{
+				PublicKeyAlgorithm: x509.RSA,
+				PublicKey:          &rsa.PublicKey{N: makeBitLenBigInt(2048), E: 65537},
+				SignatureAlgorithm: x509.DSAWithSHA256,
+			},
+			capRSAParams: false,
+			wantErr:      true,
+		},
+		{
+			desc: "unknown-sigalg",
+			cert: &x509.Certificate{
+				PublicKeyAlgorithm: x509.ECDSA,
+				PublicKey:          &ecKey.PublicKey,
+				SignatureAlgorithm: x509.UnknownSignatureAlgorithm,
+			},
+			capRSAParams: false,
+			wantErr:      true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.desc, func(t *testing.T) {
+			err := checkCertKeyAndSigAlgorithm(tc.cert, tc.capRSAParams)
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Errorf("checkCertKeyAndSigAlgorithm(..., capRSAParams=%v) = %v; wantErr=%v", tc.capRSAParams, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateChainKeyAndSigAlgorithm(t *testing.T) {
+	now := time.Now()
+	rootKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey(root): %v", err)
+	}
+	rootTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Test ECDSA Root"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	rootDER, err := x509.CreateCertificate(rand.Reader, rootTmpl, rootTmpl, &rootKey.PublicKey, rootKey)
+	if err != nil {
+		t.Fatalf("CreateCertificate(root): %v", err)
+	}
+	rootCert, err := x509.ParseCertificate(rootDER)
+	if err != nil {
+		t.Fatalf("ParseCertificate(root): %v", err)
+	}
+
+	oversizedRSAPub := &rsa.PublicKey{N: makeBitLenBigInt(maxRSAKeyBits + 1), E: 65537}
+	oversizedExpRSAPub := &rsa.PublicKey{N: makeBitLenBigInt(2048), E: maxRSAPubExp + 1}
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	leafECKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey(leaf): %v", err)
+	}
+
+	// Leaf with >8192-bit RSA key signed by valid ECDSA root: allowed.
+	oversizedLeafDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "oversized-leaf.example"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}, rootCert, oversizedRSAPub, rootKey)
+	if err != nil {
+		t.Fatalf("CreateCertificate(oversized leaf): %v", err)
+	}
+
+	// Intermediate with >8192-bit RSA key signed by valid ECDSA root: rejected.
+	oversizedIntermTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(3),
+		Subject:               pkix.Name{CommonName: "Oversized RSA Intermediate"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	oversizedIntermDER, err := x509.CreateCertificate(rand.Reader, oversizedIntermTmpl, rootCert, oversizedRSAPub, rootKey)
+	if err != nil {
+		t.Fatalf("CreateCertificate(oversized intermediate): %v", err)
+	}
+
+	// Intermediate with oversized RSA public exponent (> 2^31-1): rejected.
+	oversizedExpIntermTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(7),
+		Subject:               pkix.Name{CommonName: "Oversized Exp RSA Intermediate"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	oversizedExpIntermDER, err := x509.CreateCertificate(rand.Reader, oversizedExpIntermTmpl, rootCert, oversizedExpRSAPub, rootKey)
+	if err != nil {
+		t.Fatalf("CreateCertificate(oversized exp intermediate): %v", err)
+	}
+
+	// Leaf with Ed25519 public key signed by valid ECDSA root: rejected.
+	edLeafDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(4),
+		Subject:      pkix.Name{CommonName: "ed25519-leaf.example"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}, rootCert, edPub, rootKey)
+	if err != nil {
+		t.Fatalf("CreateCertificate(ed25519 leaf): %v", err)
+	}
+
+	// Self-signed Ed25519 root and oversized RSA root for filterTrustedRoots test.
+	edRootTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(5),
+		Subject:               pkix.Name{CommonName: "Test Ed25519 Root"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	edRootDER, err := x509.CreateCertificate(rand.Reader, edRootTmpl, edRootTmpl, edPub, edPriv)
+	if err != nil {
+		t.Fatalf("CreateCertificate(ed25519 root): %v", err)
+	}
+	edRootCert, err := x509.ParseCertificate(edRootDER)
+	if err != nil {
+		t.Fatalf("ParseCertificate(ed25519 root): %v", err)
+	}
+
+	// Leaf with ECDSA public key signed with Ed25519 (unsupported SignatureAlgorithm): rejected.
+	edSigLeafDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(8),
+		Subject:      pkix.Name{CommonName: "ed25519-sig-leaf.example"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}, edRootCert, &leafECKey.PublicKey, edPriv)
+	if err != nil {
+		t.Fatalf("CreateCertificate(ed25519 sig leaf): %v", err)
+	}
+
+	oversizedRootTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(9),
+		Subject:               pkix.Name{CommonName: "Test Oversized RSA Root"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	oversizedRootDER, err := x509.CreateCertificate(rand.Reader, oversizedRootTmpl, rootCert, oversizedRSAPub, rootKey)
+	if err != nil {
+		t.Fatalf("CreateCertificate(oversized root): %v", err)
+	}
+	oversizedRootCert, err := x509.ParseCertificate(oversizedRootDER)
+	if err != nil {
+		t.Fatalf("ParseCertificate(oversized root): %v", err)
+	}
+
+	// Valid ECDSA leaf signed by valid ECDSA root.
+	validLeafDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(6),
+		Subject:      pkix.Name{CommonName: "valid-leaf.example"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}, rootCert, &leafECKey.PublicKey, rootKey)
+	if err != nil {
+		t.Fatalf("CreateCertificate(valid leaf): %v", err)
+	}
+
+	rawPool := x509util.NewPEMCertPool()
+	rawPool.AddCert(rootCert)
+	rawPool.AddCert(edRootCert)
+	rawPool.AddCert(oversizedRootCert)
+
+	filteredPool := filterTrustedRoots(rawPool)
+	if got := len(filteredPool.RawCertificates()); got != 1 {
+		t.Fatalf("filterTrustedRoots() len = %d; want 1", got)
+	}
+	if filterTrustedRoots(nil) != nil {
+		t.Error("filterTrustedRoots(nil) != nil")
+	}
+
+	opts := NewCertValidationOpts(filteredPool, now, false, false, nil, nil, false, nil)
+
+	cases := []struct {
+		desc    string
+		chain   [][]byte
+		wantErr string
+	}{
+		{
+			desc:  "oversized-rsa-leaf-allowed",
+			chain: [][]byte{oversizedLeafDER},
+		},
+		{
+			desc:    "oversized-rsa-intermediate-rejected",
+			chain:   [][]byte{validLeafDER, oversizedIntermDER},
+			wantErr: "RSA modulus too large",
+		},
+		{
+			desc:    "oversized-rsa-exp-intermediate-rejected",
+			chain:   [][]byte{validLeafDER, oversizedExpIntermDER},
+			wantErr: "RSA public exponent too large",
+		},
+		{
+			desc:    "ed25519-leaf-rejected",
+			chain:   [][]byte{edLeafDER},
+			wantErr: "unsupported public key algorithm",
+		},
+		{
+			desc:    "ed25519-sig-leaf-rejected",
+			chain:   [][]byte{edSigLeafDER},
+			wantErr: "unsupported signature algorithm",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.desc, func(t *testing.T) {
+			_, err := ValidateChain(tc.chain, opts)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Errorf("ValidateChain() = %v; want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("ValidateChain() = %v; want error containing %q", err, tc.wantErr)
 			}
 		})
 	}

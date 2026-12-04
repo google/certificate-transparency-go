@@ -166,12 +166,13 @@ func setUpLogInfo(ctx context.Context, opts InstanceOptions) (*logInfo, error) {
 		return nil, errors.New("need to specify RootsPemFile")
 	}
 	// Load the trusted roots.
-	roots := x509util.NewPEMCertPool()
+	allRoots := x509util.NewPEMCertPool()
 	for _, pemFile := range cfg.RootsPemFile {
-		if err := roots.AppendCertsFromPEMFile(pemFile); err != nil {
+		if err := allRoots.AppendCertsFromPEMFile(pemFile); err != nil {
 			return nil, fmt.Errorf("failed to read trusted roots: %v", err)
 		}
 	}
+	roots := filterTrustedRoots(allRoots)
 
 	var signer crypto.Signer
 	if !cfg.IsMirror {
