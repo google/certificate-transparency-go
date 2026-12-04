@@ -23,10 +23,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	ct "github.com/google/certificate-transparency-go"
 	"github.com/google/certificate-transparency-go/asn1"
 	"github.com/google/certificate-transparency-go/schedule"
 	"github.com/google/certificate-transparency-go/trillian/ctfe/cache"
@@ -98,17 +100,30 @@ type Instance struct {
 	li        *logInfo
 }
 
-// RunUpdateSTH regularly updates the Instance STH so our metrics stay
-// up-to-date with any tree head changes that are not triggered by us.
+// RunUpdateSTH regularly updates the Instance STH and caches the STH in memory to
+// serve get-sth requests without hitting the backend.
+// As a side effect, this keeps metric up to date with latest tree head changes that are
+// not triggered by us.
 func (i *Instance) RunUpdateSTH(ctx context.Context, period time.Duration) {
 	c := i.li.instanceOpts.Validated.Config
 	klog.Infof("Start internal get-sth operations on %v (%d)", c.Prefix, c.LogId)
+	i.li.hasUpdateLoop.Store(true)
 	schedule.Every(ctx, period, func(ctx context.Context) {
 		klog.V(1).Infof("Force internal get-sth for %v (%d)", c.Prefix, c.LogId)
-		if _, err := i.li.getSTH(ctx); err != nil {
+		if _, err := i.UpdateSTH(ctx); err != nil {
 			klog.Warningf("Failed to retrieve STH for %v (%d): %v", c.Prefix, c.LogId, err)
 		}
 	})
+}
+
+// UpdateSTH updates the Instance STH in memory and updates metrics.
+func (i *Instance) UpdateSTH(ctx context.Context) (*ct.SignedTreeHead, error) {
+	return i.li.updateSTH(ctx)
+}
+
+// LastSTH returns the latest cached STH, or nil if none is cached yet.
+func (i *Instance) LastSTH() *ct.SignedTreeHead {
+	return i.li.getLastSTH()
 }
 
 // GetPublicKey returns the public key from the instance's signer.
@@ -129,6 +144,17 @@ func SetUpInstance(ctx context.Context, opts InstanceOptions) (*Instance, error)
 	}
 	handlers := logInfo.Handlers(opts.Validated.Config.Prefix)
 	return &Instance{Handlers: handlers, STHGetter: logInfo.sthGetter, li: logInfo}, nil
+}
+
+var defaultBlockedSPKIs = []string{
+	"ebed6475c2c2d80fcb199f3fe8dd6e6b3ce60b77eb15d4e42c3dec0c6f5b5105",
+	"49dd353dc2b919a3770645117d0e60c16115e7d1bc259eefe734b00ea434fe5f",
+	"e0254c7fcdc265e2f0f8a428dabb75ab4ae039b4872d62f5ee57f0877d5a8a41",
+	"5c0660a2b164910d8ff589c18e14552e9e0ec237dcefe2cb736d41a4811f81a0",
+	"43bffa19d6ef651451f6841e019931e96f6f2eaeff28ab4b6f1ce4576de2717b",
+	"63ecefee431d49523bc1136c4e72d0206a477086caf606cd5cf025686c109cf8",
+	"ec4ffa1ad0ac88081314b7aaffef6a91f97cd57291bb5ba686c5415f5eb4f6b6",
+	"92c063d67e8f14db71d288e11266ffdaf69cbf115f7bab14f3bc2f68d25e0e30",
 }
 
 func setUpLogInfo(ctx context.Context, opts InstanceOptions) (*logInfo, error) {
@@ -175,14 +201,20 @@ func setUpLogInfo(ctx context.Context, opts InstanceOptions) (*logInfo, error) {
 		}
 	}
 
+	rejectIntermediates := slices.Concat(defaultBlockedSPKIs, cfg.RejectIntermediates)
+	if _, err := x509util.NewPEMCertPoolWithRejectedFingerprints(rejectIntermediates); err != nil {
+		return nil, fmt.Errorf("failed to parse RejectIntermediates: %v", err)
+	}
+
 	validationOpts := CertValidationOpts{
-		trustedRoots:    roots,
-		rejectExpired:   cfg.RejectExpired,
-		rejectUnexpired: cfg.RejectUnexpired,
-		notAfterStart:   vCfg.NotAfterStart,
-		notAfterLimit:   vCfg.NotAfterLimit,
-		acceptOnlyCA:    cfg.AcceptOnlyCa,
-		extKeyUsages:    vCfg.KeyUsages,
+		trustedRoots:        roots,
+		rejectExpired:       cfg.RejectExpired,
+		rejectUnexpired:     cfg.RejectUnexpired,
+		notAfterStart:       vCfg.NotAfterStart,
+		notAfterLimit:       vCfg.NotAfterLimit,
+		acceptOnlyCA:        cfg.AcceptOnlyCa,
+		extKeyUsages:        vCfg.KeyUsages,
+		rejectIntermediates: rejectIntermediates,
 	}
 	var err error
 	validationOpts.rejectExtIds, err = parseOIDs(cfg.RejectExtensions)

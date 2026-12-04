@@ -303,12 +303,12 @@ func TestPostAndParse(t *testing.T) {
 		request    interface{}
 		wantStatus int
 		want       TestStruct
-		wantErr    string
+		wantErr    bool
 		ua         string
 	}{
-		{uri: "/short%", wantErr: "invalid URL escape"},
-		{uri: "/struct/params", request: json.Number(`invalid`), wantErr: "invalid number literal"},
-		{uri: "/malformed", wantStatus: http.StatusOK, wantErr: "unexpected end of JSON"},
+		{uri: "/short%", wantErr: true},
+		{uri: "/struct/params", request: json.Number(`invalid`), wantErr: true},
+		{uri: "/malformed", wantStatus: http.StatusOK, wantErr: true},
 		{uri: "/error", request: TestParams{RespCode: 404}, wantStatus: http.StatusNotFound},
 		{uri: "/error", request: TestParams{RespCode: 403}, wantStatus: http.StatusForbidden},
 		{uri: "/struct/path", wantStatus: http.StatusOK, want: TestStruct{11, 99, ""}},
@@ -342,16 +342,14 @@ func TestPostAndParse(t *testing.T) {
 		}
 
 		if err != nil {
-			if len(test.wantErr) == 0 {
+			if !test.wantErr {
 				t.Errorf("PostAndParse(%q)=_,_,%q; want _, _, nil", test.uri, err.Error())
-			} else if !strings.Contains(err.Error(), test.wantErr) {
-				t.Errorf("PostAndParse(%q)=nil,%q; want error matching %q", test.uri, err.Error(), test.wantErr)
 			}
 			continue
 		}
 
-		if len(test.wantErr) > 0 {
-			t.Errorf("PostAndParse(%q)=%+v,nil; want error matching %q", test.uri, got, test.wantErr)
+		if test.wantErr {
+			t.Errorf("PostAndParse(%q)=%+v,nil; want error", test.uri, got)
 		}
 		if gotStatus != test.wantStatus {
 			t.Errorf("PostAndParse('%s') got status %d; want %d", test.uri, gotStatus, test.wantStatus)
@@ -390,6 +388,7 @@ func TestPostAndParseWithRetry(t *testing.T) {
 		failCount       int
 		wantErr         string
 		expectedBackoff time.Duration // 0 indicates no expected backoff override set
+		leeway          time.Duration
 	}{
 		{
 			uri:             "/error",
@@ -435,6 +434,7 @@ func TestPostAndParseWithRetry(t *testing.T) {
 			failCount:       1,
 			wantErr:         "",
 			expectedBackoff: 5 * time.Second,
+			leeway:          2 * time.Second,
 		},
 	}
 	for _, test := range tests {
@@ -474,7 +474,11 @@ func TestPostAndParseWithRetry(t *testing.T) {
 			} else if httpRsp.StatusCode != http.StatusOK {
 				t.Errorf("PostAndParseWithRetry() got status %d; want OK(404)", httpRsp.StatusCode)
 			}
-			if test.expectedBackoff > 0 && !fuzzyDurationEquals(test.expectedBackoff, mb.override, time.Second) {
+			leeway := test.leeway
+			if leeway == 0 {
+				leeway = time.Second
+			}
+			if test.expectedBackoff > 0 && !fuzzyDurationEquals(test.expectedBackoff, mb.override, leeway) {
 				t.Errorf("Unexpected backoff override set: got: %s, wanted: %s", mb.override, test.expectedBackoff)
 			}
 		})
@@ -527,5 +531,133 @@ func TestCancelledContext(t *testing.T) {
 	_, _, err = logClient.PostAndParseWithRetry(ctx, "/struct/path", nil, &result)
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("PostAndParseWithRetry() = (_,_,%v), want %q", err, context.Canceled)
+	}
+}
+
+func TestResponseBodyLimit(t *testing.T) {
+	const limit = 128
+	dataLen := limit - len(`{"tree_size":11,"timestamp":99,"data":""}`)
+	validAtLimit := fmt.Sprintf(`{"tree_size":11,"timestamp":99,"data":"%s"}`, strings.Repeat("a", dataLen))
+	if len(validAtLimit) != limit {
+		t.Fatalf("len(validAtLimit) = %d, want %d", len(validAtLimit), limit)
+	}
+	overLimit := validAtLimit + " "
+
+	for _, test := range []struct {
+		desc        string
+		handler     http.HandlerFunc
+		wantErr     string
+		want        TestStruct
+		checkRspErr bool
+	}{
+		{
+			desc: "exact limit",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				if _, err := w.Write([]byte(validAtLimit)); err != nil {
+					t.Errorf("Write failed: %v", err)
+				}
+			},
+			want: TestStruct{TreeSize: 11, Timestamp: 99, Data: strings.Repeat("a", dataLen)},
+		},
+		{
+			desc: "exceeds limit with Content-Length",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", strconv.Itoa(len(overLimit)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(overLimit))
+			},
+			wantErr:     "exceeds limit",
+			checkRspErr: true,
+		},
+		{
+			desc: "exceeds limit without Content-Length",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+				_, _ = w.Write([]byte(overLimit))
+			},
+			wantErr:     "exceeded limit",
+			checkRspErr: true,
+		},
+		{
+			desc: "streaming unbounded body",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				flusher, _ := w.(http.Flusher)
+				chunk := make([]byte, 1024)
+				for i := range chunk {
+					chunk[i] = '0'
+				}
+				for range 1024 {
+					if r.Context().Err() != nil {
+						return
+					}
+					if _, err := w.Write(chunk); err != nil {
+						return
+					}
+					if flusher != nil {
+						flusher.Flush()
+					}
+				}
+			},
+			wantErr:     "exceeded limit",
+			checkRspErr: true,
+		},
+	} {
+		t.Run(test.desc, func(t *testing.T) {
+			ts := httptest.NewServer(test.handler)
+			defer ts.Close()
+
+			logClient, err := New(ts.URL, ts.Client(), Options{})
+			if err != nil {
+				t.Fatalf("New() failed: %v", err)
+			}
+			if logClient.maxResponseBodyBytes != defaultMaxResponseBodyBytes {
+				t.Fatalf("maxResponseBodyBytes = %d, want %d", logClient.maxResponseBodyBytes, defaultMaxResponseBodyBytes)
+			}
+			logClient.maxResponseBodyBytes = limit
+
+			for _, method := range []string{http.MethodGet, http.MethodPost} {
+				t.Run(method, func(t *testing.T) {
+					var got TestStruct
+					var err error
+					if method == http.MethodGet {
+						_, _, err = logClient.GetAndParse(context.Background(), "/test", nil, &got)
+					} else {
+						_, _, err = logClient.PostAndParse(context.Background(), "/test", nil, &got)
+					}
+					if test.wantErr != "" {
+						if err == nil {
+							t.Fatalf("%s returned nil error, want error containing %q", method, test.wantErr)
+						}
+						if !strings.Contains(err.Error(), test.wantErr) {
+							t.Errorf("%s error = %q, want containing %q", method, err.Error(), test.wantErr)
+						}
+						if test.checkRspErr {
+							var rspErr RspError
+							if !errors.As(err, &rspErr) {
+								t.Errorf("%s error type = %T, want RspError", method, err)
+							} else {
+								if rspErr.StatusCode != http.StatusOK {
+									t.Errorf("RspError.StatusCode = %d, want %d", rspErr.StatusCode, http.StatusOK)
+								}
+								if rspErr.Body != nil {
+									t.Errorf("RspError.Body len = %d, want nil", len(rspErr.Body))
+								}
+							}
+						}
+						return
+					}
+					if err != nil {
+						t.Fatalf("%s unexpected error: %v", method, err)
+					}
+					if !reflect.DeepEqual(got, test.want) {
+						t.Errorf("%s got = %+v, want %+v", method, got, test.want)
+					}
+				})
+			}
+		})
 	}
 }

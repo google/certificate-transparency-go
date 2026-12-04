@@ -1,6 +1,6 @@
 # This Dockerfile builds a base image for the certificate-transparency-go CloudBuild integration testing.
 # See https://hub.docker.com/_/golang for the set of golang base images.
-FROM golang:1.24.2-bookworm@sha256:79390b5e5af9ee6e7b1173ee3eac7fadf6751a545297672916b59bfa0ecf6f71 as ct_testbase
+FROM golang:1.27.3-bookworm@sha256:d9b6a1beb9474adc2a1ce842573639b44b2a0dd49b6669f51d3821baf9ec37c9 AS ct_testbase
 
 WORKDIR /testbase
 
@@ -19,11 +19,11 @@ RUN mkdir protoc && \
     unzip -o ${PROTOC_ZIP} -d /usr/local bin/protoc && \
     unzip -o ${PROTOC_ZIP} -d /usr/local 'include/*' \
     )
-ENV PATH /usr/local/bin:$PATH
+ENV PATH=/usr/local/bin:$PATH
 
 COPY ./integration/test-runner.sh /testbase/
 
-ENV GOPATH /go
-ENV PATH $GOPATH/bin:/testbase/protoc/bin:$PATH
+ENV GOPATH=/go
+ENV PATH=$GOPATH/bin:/testbase/protoc/bin:$PATH
 
-CMD /bin/bash -exc /testbase/test-runner.sh
+CMD ["/bin/bash", "-exc", "/testbase/test-runner.sh"]

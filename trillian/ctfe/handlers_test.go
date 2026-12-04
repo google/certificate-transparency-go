@@ -184,6 +184,7 @@ func (info handlerTestInfo) getHandlers() map[string]AppHandler {
 		"get-entries":         {Info: info.li, Handler: getEntries, Name: "GetEntries", Method: http.MethodGet},
 		"get-roots":           {Info: info.li, Handler: getRoots, Name: "GetRoots", Method: http.MethodGet},
 		"get-entry-and-proof": {Info: info.li, Handler: getEntryAndProof, Name: "GetEntryAndProof", Method: http.MethodGet},
+		"logV3JSON":           {Info: info.li, Handler: logV3JSON, Name: "LogV3JSON", Method: http.MethodGet},
 	}
 }
 
@@ -239,14 +240,17 @@ func TestGetHandlersRejectPost(t *testing.T) {
 func TestPostHandlersFailure(t *testing.T) {
 	var tests = []struct {
 		descr string
-		body  io.Reader
+		body  func() io.Reader
 		want  int
 	}{
-		{"nil", nil, http.StatusBadRequest},
-		{"''", strings.NewReader(""), http.StatusBadRequest},
-		{"malformed-json", strings.NewReader("{ !$%^& not valid json "), http.StatusBadRequest},
-		{"empty-chain", strings.NewReader(`{ "chain": [] }`), http.StatusBadRequest},
-		{"wrong-chain", strings.NewReader(`{ "chain": [ "test" ] }`), http.StatusBadRequest},
+		{"nil", func() io.Reader { return nil }, http.StatusBadRequest},
+		{"''", func() io.Reader { return strings.NewReader("") }, http.StatusBadRequest},
+		{"malformed-json", func() io.Reader { return strings.NewReader("{ !$%^& not valid json ") }, http.StatusBadRequest},
+		{"empty-chain", func() io.Reader { return strings.NewReader(`{ "chain": [] }`) }, http.StatusBadRequest},
+		{"wrong-chain", func() io.Reader { return strings.NewReader(`{ "chain": [ "test" ] }`) }, http.StatusBadRequest},
+		{"too-large-body", func() io.Reader {
+			return strings.NewReader(fmt.Sprintf(`{ "chain": [ "%s" ] }`, strings.Repeat("A", 600000)))
+		}, http.StatusRequestEntityTooLarge},
 	}
 
 	info := setupTest(t, []string{cttestonly.FakeCACertPEM}, nil)
@@ -254,9 +258,10 @@ func TestPostHandlersFailure(t *testing.T) {
 	for path, handler := range info.postHandlers() {
 		t.Run(path, func(t *testing.T) {
 			s := httptest.NewServer(handler)
+			defer s.Close()
 
 			for _, test := range tests {
-				resp, err := http.Post(s.URL+"/ct/v1/"+path, "application/json", test.body)
+				resp, err := http.Post(s.URL+"/ct/v1/"+path, "application/json", test.body())
 				if err != nil {
 					t.Errorf("http.Post(%s,%s)=(_,%q); want (_,nil)", path, test.descr, err)
 					continue
@@ -813,6 +818,91 @@ func TestGetSTH(t *testing.T) {
 				t.Errorf("GetSTH(%s).TreeHeadSignature=%s; want %s", test.descr, got, want)
 			}
 		}()
+	}
+}
+
+func TestGetSTHCached(t *testing.T) {
+	block, _ := pem.Decode([]byte(testdata.DemoPublicKey))
+	key, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		t.Fatalf("Failed to load public key: %v", err)
+	}
+	signer := testdata.NewSignerWithFixedSig(key, fakeSignature)
+	info := setupTest(t, []string{cttestonly.CACertPEM}, signer)
+	defer info.mockCtrl.Finish()
+
+	// Initially seed in-memory STH as would happen from UpdateSTH loop.
+	// Note: info.client has NO EXPECT calls for GetLatestSignedLogRoot,
+	// verifying that serving get-sth from cache does not issue any backend RPC.
+	cachedSTH1 := &ct.SignedTreeHead{
+		Version:        ct.V1,
+		TreeSize:       100,
+		Timestamp:      11111,
+		SHA256RootHash: ct.SHA256Hash(bytes.Repeat([]byte{0x01}, 32)),
+		TreeHeadSignature: ct.DigitallySigned{
+			Algorithm: tls.SignatureAndHashAlgorithm{
+				Hash:      tls.SHA256,
+				Signature: tls.ECDSA,
+			},
+			Signature: []byte("sig1"),
+		},
+	}
+	info.li.setLastSTH(cachedSTH1)
+
+	handler := AppHandler{Info: info.li, Handler: getSTH, Name: "GetSTH", Method: http.MethodGet}
+
+	// First request: served from cache
+	req, err := http.NewRequest(http.MethodGet, "http://example.com/ct/v1/get-sth", nil)
+	if err != nil {
+		t.Fatalf("Failed to create request: %v", err)
+	}
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if got, want := w.Code, http.StatusOK; got != want {
+		t.Fatalf("GetSTH Code=%d, want %d", got, want)
+	}
+	var rsp1 ct.GetSTHResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &rsp1); err != nil {
+		t.Fatalf("Failed to unmarshal json response: %s", w.Body.Bytes())
+	}
+	if got, want := rsp1.TreeSize, uint64(100); got != want {
+		t.Errorf("GetSTH TreeSize=%d, want %d", got, want)
+	}
+	if got, want := rsp1.Timestamp, uint64(11111); got != want {
+		t.Errorf("GetSTH Timestamp=%d, want %d", got, want)
+	}
+
+	// Now simulate the UpdateSTH background loop updating the in-memory STH
+	cachedSTH2 := &ct.SignedTreeHead{
+		Version:        ct.V1,
+		TreeSize:       200,
+		Timestamp:      22222,
+		SHA256RootHash: ct.SHA256Hash(bytes.Repeat([]byte{0x02}, 32)),
+		TreeHeadSignature: ct.DigitallySigned{
+			Algorithm: tls.SignatureAndHashAlgorithm{
+				Hash:      tls.SHA256,
+				Signature: tls.ECDSA,
+			},
+			Signature: []byte("sig2"),
+		},
+	}
+	info.li.setLastSTH(cachedSTH2)
+
+	// Second request: served from updated in-memory cache, still zero backend RPCs
+	w2 := httptest.NewRecorder()
+	handler.ServeHTTP(w2, req)
+	if got, want := w2.Code, http.StatusOK; got != want {
+		t.Fatalf("GetSTH Code=%d, want %d", got, want)
+	}
+	var rsp2 ct.GetSTHResponse
+	if err := json.Unmarshal(w2.Body.Bytes(), &rsp2); err != nil {
+		t.Fatalf("Failed to unmarshal json response: %s", w2.Body.Bytes())
+	}
+	if got, want := rsp2.TreeSize, uint64(200); got != want {
+		t.Errorf("GetSTH TreeSize=%d, want %d", got, want)
+	}
+	if got, want := rsp2.Timestamp, uint64(22222); got != want {
+		t.Errorf("GetSTH Timestamp=%d, want %d", got, want)
 	}
 }
 
@@ -2171,6 +2261,31 @@ func TestGetEntryAndProof(t *testing.T) {
 	}
 }
 
+func TestGetLogV3JSON(t *testing.T) {
+	info := setupTest(t, nil, nil)
+	defer info.mockCtrl.Finish()
+	info.li.instanceOpts.Validated.Config.Logv3Url = "http://example.com"
+	handler := AppHandler{Info: info.li, Handler: logV3JSON, Name: "LogV3JSON", Method: http.MethodGet}
+
+	req, err := http.NewRequest(http.MethodGet, "http://example.com/log.v3.json", nil)
+	if err != nil {
+		t.Fatalf("Failed to create request: %v", err)
+	}
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if got, want := w.Code, http.StatusOK; got != want {
+		t.Fatalf("http.Get(logV3JSON)=%d; want %d", got, want)
+	}
+
+	var parsedJSON map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &parsedJSON); err != nil {
+		t.Fatalf("json.Unmarshal(%q)=%q; want nil", w.Body.Bytes(), err)
+	}
+	if got := len(parsedJSON); got < 4 {
+		t.Errorf("len(json)=%d; want >=4", got)
+	}
+}
+
 func createJSONChain(t *testing.T, p x509util.PEMCertPool) io.Reader {
 	t.Helper()
 	var req ct.AddChainRequest
@@ -2303,4 +2418,121 @@ func (m cmpMatcher) Matches(got interface{}) bool {
 }
 func (m cmpMatcher) String() string {
 	return fmt.Sprintf("equals %v", m.want)
+}
+
+func TestGetEntriesProxyHeader(t *testing.T) {
+	merkleLeaf := ct.MerkleTreeLeaf{
+		Version:  ct.V1,
+		LeafType: ct.TimestampedEntryLeafType,
+		TimestampedEntry: &ct.TimestampedEntry{
+			Timestamp:  12345,
+			EntryType:  ct.X509LogEntryType,
+			X509Entry:  &ct.ASN1Cert{Data: []byte("certdata")},
+			Extensions: ct.CTExtensions{},
+		},
+	}
+	merkleBytes, err := tls.Marshal(merkleLeaf)
+	if err != nil {
+		t.Fatalf("tls.Marshal failed: %v", err)
+	}
+
+	tests := []struct {
+		name       string
+		emitHeader bool
+		wantHeader string
+	}{
+		{name: "header disabled", emitHeader: false, wantHeader: ""},
+		{name: "header enabled", emitHeader: true, wantHeader: "2"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func(old bool) { *emitProxyHeaders = old }(*emitProxyHeaders)
+			*emitProxyHeaders = tc.emitHeader
+
+			info := setupTest(t, nil, nil)
+			defer info.mockCtrl.Finish()
+
+			slr := mustMarshalRoot(t, &types.LogRootV1{TreeSize: 100})
+			leaves := []*trillian.LogLeaf{
+				{LeafIndex: 0, MerkleLeafHash: []byte("hash0"), LeafValue: merkleBytes, ExtraData: []byte("extra0")},
+				{LeafIndex: 1, MerkleLeafHash: []byte("hash1"), LeafValue: merkleBytes, ExtraData: []byte("extra1")},
+			}
+
+			glbrr := &trillian.GetLeavesByRangeRequest{LogId: 0x42, StartIndex: 0, Count: 2}
+			rsp := trillian.GetLeavesByRangeResponse{SignedLogRoot: slr, Leaves: leaves}
+			info.client.EXPECT().GetLeavesByRange(deadlineMatcher(), cmpMatcher{glbrr}).Return(&rsp, nil)
+
+			handler := AppHandler{Info: info.li, Handler: getEntries, Name: "GetEntries", Method: http.MethodGet}
+			req, err := http.NewRequest(http.MethodGet, "/ct/v1/get-entries?start=0&end=1", nil)
+			if err != nil {
+				t.Fatalf("Failed to create request: %v", err)
+			}
+
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("getEntries returned %d, want %d", w.Code, http.StatusOK)
+			}
+
+			if got := w.Header().Get("X-CTFE-Leaves-Fetched"); got != tc.wantHeader {
+				t.Errorf("X-CTFE-Leaves-Fetched header = %q, want %q", got, tc.wantHeader)
+			}
+		})
+	}
+}
+
+func TestGetSTHCacheControl(t *testing.T) {
+	block, _ := pem.Decode([]byte(testdata.DemoPublicKey))
+	key, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		t.Fatalf("Failed to load public key: %v", err)
+	}
+	signer := testdata.NewSignerWithFixedSig(key, fakeSignature)
+
+	tests := []struct {
+		name         string
+		cacheSeconds uint
+		wantHeader   string
+	}{
+		{name: "non-zero", cacheSeconds: 10, wantHeader: "public, max-age=10"},
+		{name: "over-limit", cacheSeconds: 11, wantHeader: "public, max-age=10"},
+		{name: "disabled", cacheSeconds: 0, wantHeader: ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			*getSTHCacheSeconds = tc.cacheSeconds
+
+			info := setupTest(t, []string{cttestonly.CACertPEM}, signer)
+			defer info.mockCtrl.Finish()
+
+			rpcRsp := makeGetRootResponseForTest(t, 12345000000, 25, []byte("abcdabcdabcdabcdabcdabcdabcdabcd"))
+			srReq := &trillian.GetLatestSignedLogRootRequest{LogId: 0x42}
+			info.client.EXPECT().GetLatestSignedLogRoot(deadlineMatcher(), cmpMatcher{srReq}).Return(rpcRsp, nil)
+
+			req, err := http.NewRequest(http.MethodGet, "http://example.com/ct/v1/get-sth", nil)
+			if err != nil {
+				t.Fatalf("Failed to create request: %v", err)
+			}
+
+			handler := AppHandler{Info: info.li, Handler: getSTH, Name: "GetSTH", Method: http.MethodGet}
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("getSTH returned %d, want %d", w.Code, http.StatusOK)
+			}
+
+			if got := w.Header().Get("Cache-Control"); got != tc.wantHeader {
+				t.Errorf("Cache-Control header = %q, want %q", got, tc.wantHeader)
+			}
+			if tc.wantHeader == "" {
+				if _, ok := w.Header()["Cache-Control"]; ok {
+					t.Errorf("Cache-Control header is present, want omitted")
+				}
+			}
+		})
+	}
 }
