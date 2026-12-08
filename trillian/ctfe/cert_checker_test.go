@@ -24,6 +24,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
+	"math"
 	"math/big"
 	"strings"
 	"testing"
@@ -683,25 +684,6 @@ func TestCheckCertKeyAndSigAlgorithm(t *testing.T) {
 			wantErr:      true,
 		},
 		{
-			desc: "oversized-rsa-exponent-leaf-uncapped",
-			cert: &x509.Certificate{
-				PublicKeyAlgorithm: x509.RSA,
-				PublicKey:          &rsa.PublicKey{N: makeBitLenBigInt(2048), E: maxRSAPubExp + 1},
-				SignatureAlgorithm: x509.SHA256WithRSA,
-			},
-			capRSAParams: false,
-		},
-		{
-			desc: "oversized-rsa-exponent-ca-rejected",
-			cert: &x509.Certificate{
-				PublicKeyAlgorithm: x509.RSA,
-				PublicKey:          &rsa.PublicKey{N: makeBitLenBigInt(2048), E: maxRSAPubExp + 1},
-				SignatureAlgorithm: x509.SHA256WithRSA,
-			},
-			capRSAParams: true,
-			wantErr:      true,
-		},
-		{
 			desc: "rsa-nil-modulus-rejected",
 			cert: &x509.Certificate{
 				PublicKeyAlgorithm: x509.RSA,
@@ -840,6 +822,42 @@ func TestCheckCertKeyAndSigAlgorithm(t *testing.T) {
 		},
 	}
 
+	if math.MaxInt > maxRSAPubExp {
+		oversizedExp64 := int64(maxRSAPubExp) + 1
+		oversizedExp := int(oversizedExp64)
+		tests = append(tests,
+			struct {
+				desc         string
+				cert         *x509.Certificate
+				capRSAParams bool
+				wantErr      bool
+			}{
+				desc: "oversized-rsa-exponent-leaf-uncapped",
+				cert: &x509.Certificate{
+					PublicKeyAlgorithm: x509.RSA,
+					PublicKey:          &rsa.PublicKey{N: makeBitLenBigInt(2048), E: oversizedExp},
+					SignatureAlgorithm: x509.SHA256WithRSA,
+				},
+				capRSAParams: false,
+			},
+			struct {
+				desc         string
+				cert         *x509.Certificate
+				capRSAParams bool
+				wantErr      bool
+			}{
+				desc: "oversized-rsa-exponent-ca-rejected",
+				cert: &x509.Certificate{
+					PublicKeyAlgorithm: x509.RSA,
+					PublicKey:          &rsa.PublicKey{N: makeBitLenBigInt(2048), E: oversizedExp},
+					SignatureAlgorithm: x509.SHA256WithRSA,
+				},
+				capRSAParams: true,
+				wantErr:      true,
+			},
+		)
+	}
+
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
 			err := checkCertKeyAndSigAlgorithm(tc.cert, tc.capRSAParams)
@@ -875,7 +893,6 @@ func TestValidateChainKeyAndSigAlgorithm(t *testing.T) {
 	}
 
 	oversizedRSAPub := &rsa.PublicKey{N: makeBitLenBigInt(maxRSAKeyBits + 1), E: 65537}
-	oversizedExpRSAPub := &rsa.PublicKey{N: makeBitLenBigInt(2048), E: maxRSAPubExp + 1}
 	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("ed25519.GenerateKey: %v", err)
@@ -910,21 +927,6 @@ func TestValidateChainKeyAndSigAlgorithm(t *testing.T) {
 	oversizedIntermDER, err := x509.CreateCertificate(rand.Reader, oversizedIntermTmpl, rootCert, oversizedRSAPub, rootKey)
 	if err != nil {
 		t.Fatalf("CreateCertificate(oversized intermediate): %v", err)
-	}
-
-	// Intermediate with oversized RSA public exponent (> 2^31-1): rejected.
-	oversizedExpIntermTmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(7),
-		Subject:               pkix.Name{CommonName: "Oversized Exp RSA Intermediate"},
-		NotBefore:             now.Add(-time.Hour),
-		NotAfter:              now.Add(24 * time.Hour),
-		KeyUsage:              x509.KeyUsageCertSign,
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-	}
-	oversizedExpIntermDER, err := x509.CreateCertificate(rand.Reader, oversizedExpIntermTmpl, rootCert, oversizedExpRSAPub, rootKey)
-	if err != nil {
-		t.Fatalf("CreateCertificate(oversized exp intermediate): %v", err)
 	}
 
 	// Leaf with Ed25519 public key signed by valid ECDSA root: rejected.
@@ -1030,11 +1032,6 @@ func TestValidateChainKeyAndSigAlgorithm(t *testing.T) {
 			wantErr: "RSA modulus too large",
 		},
 		{
-			desc:    "oversized-rsa-exp-intermediate-rejected",
-			chain:   [][]byte{validLeafDER, oversizedExpIntermDER},
-			wantErr: "RSA public exponent too large",
-		},
-		{
 			desc:    "ed25519-leaf-rejected",
 			chain:   [][]byte{edLeafDER},
 			wantErr: "unsupported public key algorithm",
@@ -1044,6 +1041,32 @@ func TestValidateChainKeyAndSigAlgorithm(t *testing.T) {
 			chain:   [][]byte{edSigLeafDER},
 			wantErr: "unsupported signature algorithm",
 		},
+	}
+	if math.MaxInt > maxRSAPubExp {
+		oversizedExp64 := int64(maxRSAPubExp) + 1
+		oversizedExpRSAPub := &rsa.PublicKey{N: makeBitLenBigInt(2048), E: int(oversizedExp64)}
+		oversizedExpIntermTmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(7),
+			Subject:               pkix.Name{CommonName: "Oversized Exp RSA Intermediate"},
+			NotBefore:             now.Add(-time.Hour),
+			NotAfter:              now.Add(24 * time.Hour),
+			KeyUsage:              x509.KeyUsageCertSign,
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+		}
+		oversizedExpIntermDER, err := x509.CreateCertificate(rand.Reader, oversizedExpIntermTmpl, rootCert, oversizedExpRSAPub, rootKey)
+		if err != nil {
+			t.Fatalf("CreateCertificate(oversized exp intermediate): %v", err)
+		}
+		cases = append(cases, struct {
+			desc    string
+			chain   [][]byte
+			wantErr string
+		}{
+			desc:    "oversized-rsa-exp-intermediate-rejected",
+			chain:   [][]byte{validLeafDER, oversizedExpIntermDER},
+			wantErr: "RSA public exponent too large",
+		})
 	}
 	for _, tc := range cases {
 		t.Run(tc.desc, func(t *testing.T) {
