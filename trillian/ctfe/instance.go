@@ -173,6 +173,9 @@ func setUpLogInfo(ctx context.Context, opts InstanceOptions) (*logInfo, error) {
 		}
 	}
 	roots := filterTrustedRoots(allRoots)
+	if !cfg.IsMirror && len(roots.RawCertificates()) == 0 {
+		klog.Errorf("%v (%d): no valid trusted roots remain after filtering", cfg.Prefix, cfg.LogId)
+	}
 
 	var signer crypto.Signer
 	if !cfg.IsMirror {
