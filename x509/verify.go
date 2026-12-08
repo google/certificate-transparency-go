@@ -712,7 +712,12 @@ func (c *Certificate) isValid(certType int, currentChain []*Certificate, opts *V
 	}
 
 	if !opts.DisablePathLenChecks && c.BasicConstraintsValid && c.MaxPathLen >= 0 {
-		numIntermediates := len(currentChain) - 1
+		numIntermediates := 0
+		for _, intermediate := range currentChain[1:] {
+			if !bytes.Equal(intermediate.RawSubject, intermediate.RawIssuer) {
+				numIntermediates++
+			}
+		}
 		if numIntermediates > c.MaxPathLen {
 			return CertificateInvalidError{c, TooManyIntermediates, ""}
 		}
