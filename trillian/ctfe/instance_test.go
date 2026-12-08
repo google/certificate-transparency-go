@@ -15,12 +15,22 @@
 package ctfe
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
+	encpem "encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -29,6 +39,8 @@ import (
 	ct "github.com/google/certificate-transparency-go"
 	"github.com/google/certificate-transparency-go/trillian/ctfe/cache"
 	"github.com/google/certificate-transparency-go/trillian/ctfe/configpb"
+	"github.com/google/certificate-transparency-go/x509"
+	"github.com/google/certificate-transparency-go/x509/pkix"
 	"github.com/google/trillian/crypto/keys"
 	"github.com/google/trillian/crypto/keys/pem"
 	"github.com/google/trillian/crypto/keyspb"
@@ -492,5 +504,103 @@ func TestInstanceRunUpdateSTH(t *testing.T) {
 	time.Sleep(2 * time.Second)
 	if sth := inst.LastSTH(); sth == nil || sth.TreeSize != 20 {
 		t.Fatal("timed out waiting for RunUpdateSTH to update LastSTH to 20")
+	}
+}
+
+func TestSetUpLogInfoFiltersRoots(t *testing.T) {
+	now := time.Now()
+	validKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	validTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Valid ECDSA Root"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	validDER, err := x509.CreateCertificate(rand.Reader, validTmpl, validTmpl, &validKey.PublicKey, validKey)
+	if err != nil {
+		t.Fatalf("CreateCertificate(valid): %v", err)
+	}
+	validCert, err := x509.ParseCertificate(validDER)
+	if err != nil {
+		t.Fatalf("ParseCertificate(valid): %v", err)
+	}
+
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	edTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: "Unsupported Ed25519 Root"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	edDER, err := x509.CreateCertificate(rand.Reader, edTmpl, edTmpl, edPub, edPriv)
+	if err != nil {
+		t.Fatalf("CreateCertificate(ed25519): %v", err)
+	}
+
+	oversizedRSAPub := &rsa.PublicKey{N: makeBitLenBigInt(maxRSAKeyBits + 1), E: 65537}
+	oversizedTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(3),
+		Subject:               pkix.Name{CommonName: "Oversized RSA Root"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	oversizedDER, err := x509.CreateCertificate(rand.Reader, oversizedTmpl, validCert, oversizedRSAPub, validKey)
+	if err != nil {
+		t.Fatalf("CreateCertificate(oversized RSA): %v", err)
+	}
+
+	var pemBuf bytes.Buffer
+	for _, der := range [][]byte{validDER, edDER, oversizedDER} {
+		if err := encpem.Encode(&pemBuf, &encpem.Block{Type: "CERTIFICATE", Bytes: der}); err != nil {
+			t.Fatalf("pem.Encode: %v", err)
+		}
+	}
+	rootsPath := filepath.Join(t.TempDir(), "roots.pem")
+	if err := os.WriteFile(rootsPath, pemBuf.Bytes(), 0o600); err != nil {
+		t.Fatalf("os.WriteFile: %v", err)
+	}
+
+	privKey := mustMarshalAny(&keyspb.PEMKeyFile{Path: "../testdata/ct-http-server.privkey.pem", Password: "dirk"})
+	cfg := &configpb.LogConfig{
+		LogId:        44,
+		Prefix:       "/filterroots",
+		RootsPemFile: []string{rootsPath},
+		PrivateKey:   privKey,
+	}
+	vCfg, err := ValidateLogConfig(cfg)
+	if err != nil {
+		t.Fatalf("ValidateLogConfig(): %v", err)
+	}
+	li, err := setUpLogInfo(t.Context(), InstanceOptions{
+		Validated:     vCfg,
+		Deadline:      time.Second,
+		MetricFactory: monitoring.InertMetricFactory{},
+		CacheType:     cache.NOOP,
+		RequestLog:    new(DefaultRequestLog),
+	})
+	if err != nil {
+		t.Fatalf("setUpLogInfo(): %v", err)
+	}
+	got := li.validationOpts.trustedRoots.RawCertificates()
+	if len(got) != 1 {
+		t.Fatalf("trustedRoots len = %d; want 1", len(got))
+	}
+	if !got[0].Equal(validCert) {
+		t.Errorf("trustedRoots[0] subject = %q; want %q", got[0].Subject.CommonName, validCert.Subject.CommonName)
 	}
 }
