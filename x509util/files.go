@@ -100,10 +100,13 @@ func GetIssuer(cert *x509.Certificate, client *http.Client) (*x509.Certificate, 
 	}
 	issuerURL := cert.IssuingCertificateURL[0]
 	rsp, err := client.Get(issuerURL)
-	if err != nil || rsp.StatusCode != http.StatusOK {
+	if err != nil {
 		return nil, fmt.Errorf("failed to get issuer from %q: %v", issuerURL, err)
 	}
 	defer rsp.Body.Close()
+	if rsp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("failed to get issuer from %q: unexpected HTTP status %s", issuerURL, rsp.Status)
+	}
 	body, err := io.ReadAll(rsp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read issuer from %q: %v", issuerURL, err)
