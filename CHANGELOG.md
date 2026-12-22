@@ -2,10 +2,87 @@
 
 ## HEAD
 
-* Bump trillian to v1.8.0, and drop tracing support by @phbnf
-* Fix `tls.Unmarshal` decoding a `Uint24` field from the start of the buffer instead of the field's offset by @robstradling
-* Switch Ed25519 import from deprecated `golang.org/x/crypto/ed25519` to stdlib `crypto/ed25519` by @JasonPowr
-* Added `--emit_proxy_headers` flag to ctfe by @mhutchinson
+## v1.5.0
+
+> [!IMPORTANT]
+> This is the final release of `google/certificate-transparency-go`, which is now deprecated.
+> CT log operators running Trillian/CTFE-based logs are advised to migrate off CTFE (e.g., to Static CT / [TesseraCT](https://github.com/transparency-dev/tesseract)).
+
+### Breaking / Notable Changes
+* **CTFE RSA/ECDSA allowlist:** In line with the [Chrome CT Log Policy update](https://groups.google.com/a/chromium.org/g/ct-policy/c/mfIHqsrqgV8), submitted chains and trusted roots are now restricted to RSA and ECDSA keys and signature algorithms. Non-conforming roots in `RootsPemFile` are logged with a warning and skipped on startup (operators are advised to remove non-RSA/ECDSA roots from their `RootsPemFile` configuration).
+* **Go 1.26 & Trillian v1.8.1:** Minimum Go version bumped to `1.26.6` (toolchain `go1.26.11`), Trillian bumped to `v1.8.1`, and OpenCensus tracing support (`--tracing`, `--tracing_project_id`, `--tracing_percent` flags) removed in https://github.com/google/certificate-transparency-go/pull/1832 and https://github.com/google/certificate-transparency-go/pull/1868.
+* **Request & response size limits:** CTFE `add-chain`/`add-pre-chain` handlers cap request bodies at 512 KiB and `ValidateChain` rejects chains longer than 100 certificates (https://github.com/google/certificate-transparency-go/pull/1851); `jsonclient` caps HTTP response bodies at 64 MiB (https://github.com/google/certificate-transparency-go/pull/1864).
+
+### CTFE
+* ctfe: enforce RSA/ECDSA allowlist policy requirements by @phbnf in https://github.com/google/certificate-transparency-go/pull/1866
+* Limit size of accepted add requests by @AlCutter in https://github.com/google/certificate-transparency-go/pull/1851
+* Disable MPTCP on ctfe binary by @AlCutter in https://github.com/google/certificate-transparency-go/pull/1846
+* Use cached STHs for serving by @AlCutter in https://github.com/google/certificate-transparency-go/pull/1838
+* Default list of intermediates to block by @phbnf in https://github.com/google/certificate-transparency-go/pull/1843 *(also in v1.4.0)*
+* Block submission per intermediate by @phbnf in https://github.com/google/certificate-transparency-go/pull/1842 *(also in v1.4.0)*
+* Add cache-control header for get-sth by @AlCutter in https://github.com/google/certificate-transparency-go/pull/1839
+* [CTFE] Added flag to enable `X-CTFE-*` headers for proxies by @mhutchinson in https://github.com/google/certificate-transparency-go/pull/1794
+
+### Libraries
+* jsonclient: reduce backoff multiplier on success by @jsha in https://github.com/google/certificate-transparency-go/pull/1702
+* jsonclient: limit HTTP response body size by @AlCutter in https://github.com/google/certificate-transparency-go/pull/1864
+* x509: reject certificate signatures that aren't a whole number of bytes by @rootkiller6788 in https://github.com/google/certificate-transparency-go/pull/1841
+* tls: decode Uint24 from the field offset by @robstradling in https://github.com/google/certificate-transparency-go/pull/1822
+* chore: Switch ed25519 import from deprecated x/crypto to stdlib by @JasonPowr in https://github.com/google/certificate-transparency-go/pull/1795
+* asn1: add depth limit to Unmarshal to prevent stack exhaustion by @marwan9696 in https://github.com/google/certificate-transparency-go/pull/1789
+
+### Misc
+* docs: mark repository as EOL and unmaintained by @phbnf in https://github.com/google/certificate-transparency-go/pull/1867
+* Fix LICENSE by @AlCutter in https://github.com/google/certificate-transparency-go/pull/1840
+* Remove CloudBuild interactions with GKE CI by @AlCutter in https://github.com/google/certificate-transparency-go/pull/1821
+* [Flakes] Made test less flaky by @mhutchinson in https://github.com/google/certificate-transparency-go/pull/1799
+
+### Dependency updates
+* Bump Trillian to v1.8.1 & tidy by @AlCutter in https://github.com/google/certificate-transparency-go/pull/1868
+* fix: [vulns] Increase go toolchain version to 1.26.11 by @phbnf in https://github.com/google/certificate-transparency-go/pull/1865
+* Bump go.opentelemetry.io/otel/sdk from 1.45.0 to 1.47.0 by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1854
+* Bump the docker-deps group across 3 directories with 2 updates by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1862
+* Bump the all-deps group with 6 updates by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1861
+* Bump the all-deps group with 8 updates by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1863
+* Bump github.com/go-jose/go-jose/v4 from 4.1.4 to 4.1.6 by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1853
+* Bump the docker-deps group across 3 directories with 2 updates by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1847
+* Bump the all-deps group across 1 directory with 7 updates by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1848
+* Bump the all-deps group across 1 directory with 6 updates by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1849
+* fix: [vulns] Increase go toolchain version by @mhutchinson in https://github.com/google/certificate-transparency-go/pull/1850
+* Bump the docker-deps group across 3 directories with 2 updates by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1835
+* Bump the all-deps group with 4 updates by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1836
+* Bump Trillian to v1.8.0, go to v1.26.0, and drop tracing support by @phbnf in https://github.com/google/certificate-transparency-go/pull/1832
+* Bump google.golang.org/grpc from 1.83.1 to 1.83.2 by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1823
+* Bump the all-deps group across 1 directory with 8 updates by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1814
+* Bump the docker-deps group across 2 directories with 2 updates by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1819
+* Bump google.golang.org/grpc from 1.81.1 to 1.83.1 by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1820
+* Bump the docker-deps group across 3 directories with 3 updates by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1813
+* Bump the all-deps group with 7 updates by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1805
+* Bump golang.org/x/net from 0.54.0 to 0.55.0 by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1807
+* Bump the all-deps group with 7 updates by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1797
+* Bump the docker-deps group across 2 directories with 2 updates by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1798
+* Bump the all-deps group with 3 updates by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1796
+* Bump the docker-deps group across 3 directories with 3 updates by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1792
+* Bump the all-deps group with 5 updates by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1791
+* Bump the all-deps group with 2 updates by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1790
+* Bump github.com/jackc/pgx/v5 from 5.9.1 to 5.9.2 by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1787
+* Bump go.opentelemetry.io/otel/sdk from 1.42.0 to 1.43.0 by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1784
+* Bump github.com/go-jose/go-jose/v4 from 4.1.3 to 4.1.4 by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1783
+* Bump the all-deps group with 2 updates by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1780
+* Bump the docker-deps group across 2 directories with 1 update by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1782
+* Bump the all-deps group with 9 updates by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1781
+* Bump go.etcd.io/etcd/v3 from 3.6.8 to 3.6.9 by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1778
+* Bump google.golang.org/grpc from 1.79.1 to 1.79.3 by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1777
+* Bump the docker-deps group across 2 directories with 1 update by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1773
+* Bump the all-deps group with 2 updates by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1772
+* Bump go.opentelemetry.io/otel/sdk from 1.39.0 to 1.40.0 by @dependabot[bot] in https://github.com/google/certificate-transparency-go/pull/1774
+
+### New Contributors
+* @marwan9696 made their first contribution in https://github.com/google/certificate-transparency-go/pull/1789
+* @JasonPowr made their first contribution in https://github.com/google/certificate-transparency-go/pull/1795
+* @rootkiller6788 made their first contribution in https://github.com/google/certificate-transparency-go/pull/1841
+
+**Full Changelog**: https://github.com/google/certificate-transparency-go/compare/v1.3.3...v1.5.0
 
 ## v1.3.3
 

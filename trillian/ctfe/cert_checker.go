@@ -16,6 +16,8 @@ package ctfe
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/rsa"
 	"errors"
 	"fmt"
 	"time"
@@ -23,9 +25,16 @@ import (
 	"github.com/google/certificate-transparency-go/asn1"
 	"github.com/google/certificate-transparency-go/x509"
 	"github.com/google/certificate-transparency-go/x509util"
+	"k8s.io/klog/v2"
 )
 
-const maxChainLength = 100
+const (
+	maxChainLength = 100
+	// maxRSAKeyBits and maxRSAPubExp cap RSA key parameters on CA certificates
+	// (intermediates and roots) prior to signature verification.
+	maxRSAKeyBits = 8192
+	maxRSAPubExp  = 1<<31 - 1
+)
 
 var (
 	ErrNoRFCCompliantPathFound = errors.New("no RFC compliant path to root found when trying to validate chain")
@@ -48,6 +57,60 @@ func IsPrecertificate(cert *x509.Certificate) (bool, error) {
 	return false, nil
 }
 
+// checkCertKeyAndSigAlgorithm checks that c uses an RSA or ECDSA public key
+// and signature algorithm. If capRSAParams is true (for intermediates and roots),
+// it also caps the RSA modulus bit length and public exponent.
+func checkCertKeyAndSigAlgorithm(c *x509.Certificate, capRSAParams bool) error {
+	switch c.PublicKeyAlgorithm {
+	case x509.RSA:
+		pub, ok := c.PublicKey.(*rsa.PublicKey)
+		if !ok || pub == nil || pub.N == nil || pub.N.Sign() <= 0 || pub.E <= 0 {
+			return errors.New("x509: invalid RSA public key")
+		}
+		if capRSAParams {
+			if pub.N.BitLen() > maxRSAKeyBits {
+				return fmt.Errorf("x509: RSA modulus too large (%d bits > %d)", pub.N.BitLen(), maxRSAKeyBits)
+			}
+			if pub.E > maxRSAPubExp {
+				return fmt.Errorf("x509: RSA public exponent too large (%d)", pub.E)
+			}
+		}
+	case x509.ECDSA:
+		if pub, ok := c.PublicKey.(*ecdsa.PublicKey); !ok || pub == nil {
+			return errors.New("x509: invalid ECDSA public key")
+		}
+	default:
+		return fmt.Errorf("x509: unsupported public key algorithm %v", c.PublicKeyAlgorithm)
+	}
+	switch c.SignatureAlgorithm {
+	case x509.MD2WithRSA, x509.MD5WithRSA, x509.SHA1WithRSA,
+		x509.SHA256WithRSA, x509.SHA384WithRSA, x509.SHA512WithRSA,
+		x509.SHA256WithRSAPSS, x509.SHA384WithRSAPSS, x509.SHA512WithRSAPSS,
+		x509.ECDSAWithSHA1, x509.ECDSAWithSHA256, x509.ECDSAWithSHA384, x509.ECDSAWithSHA512:
+		return nil
+	default:
+		return fmt.Errorf("x509: unsupported signature algorithm %v", c.SignatureAlgorithm)
+	}
+}
+
+// filterTrustedRoots returns a copy of pool excluding roots that fail
+// checkCertKeyAndSigAlgorithm (with CA key caps enabled), logging a warning
+// for each skipped root so deployments with legacy roots still start up.
+func filterTrustedRoots(pool *x509util.PEMCertPool) *x509util.PEMCertPool {
+	if pool == nil {
+		return nil
+	}
+	filtered := x509util.NewPEMCertPool()
+	for _, c := range pool.RawCertificates() {
+		if err := checkCertKeyAndSigAlgorithm(c, true); err != nil {
+			klog.Warningf("Ignoring root %q: %v", x509util.NameToString(c.Subject), err)
+			continue
+		}
+		filtered.AddCert(c)
+	}
+	return filtered
+}
+
 // ValidateChain takes the certificate chain as it was parsed from a JSON request. Ensures all
 // elements in the chain decode as X.509 certificates. Ensures that there is a valid path from the
 // end entity certificate in the chain to a trusted root cert, possibly using the intermediates
@@ -67,6 +130,11 @@ func ValidateChain(rawChain [][]byte, validationOpts CertValidationOpts) ([]*x50
 	for i, certBytes := range rawChain {
 		cert, err := x509.ParseCertificate(certBytes)
 		if x509.IsFatal(err) {
+			return nil, err
+		}
+		// Enforce RSA/ECDSA key and signature algorithms on every cert in the chain;
+		// cap RSA modulus/exponent only on intermediates and submitted roots (i > 0).
+		if err := checkCertKeyAndSigAlgorithm(cert, i > 0); err != nil {
 			return nil, err
 		}
 
