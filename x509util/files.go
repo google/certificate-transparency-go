@@ -26,6 +26,25 @@ import (
 	"github.com/google/certificate-transparency-go/x509"
 )
 
+// maxHTTPResponseBytes is the largest HTTP response body accepted when
+// retrieving issuer certificates or CRLs from URLs embedded in certificates,
+// so that a malicious server cannot exhaust memory with an unbounded body.
+const maxHTTPResponseBytes = 64 * 1024 * 1024 // 64 MiB
+
+// readLimited reads all of r, failing rather than truncating if it holds more
+// than maxHTTPResponseBytes. A silently truncated PEM bundle could drop later
+// certificates or CRLs without any error.
+func readLimited(r io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxHTTPResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxHTTPResponseBytes {
+		return nil, fmt.Errorf("response body exceeds %d bytes", maxHTTPResponseBytes)
+	}
+	return data, nil
+}
+
 // ReadPossiblePEMFile loads data from a file which may be in DER format
 // or may be in PEM format (with the given blockname).
 func ReadPossiblePEMFile(filename, blockname string) ([][]byte, error) {
@@ -49,7 +68,8 @@ func ReadPossiblePEMURL(target, blockname string) ([][]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to http.Get(%q): %v", target, err)
 	}
-	data, err := io.ReadAll(rsp.Body)
+	defer rsp.Body.Close()
+	data, err := readLimited(rsp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("failed to io.ReadAll(%q): %v", target, err)
 	}
@@ -88,7 +108,8 @@ func ReadFileOrURL(target string, client *http.Client) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to http.Get(%q): %v", target, err)
 	}
-	return io.ReadAll(rsp.Body)
+	defer rsp.Body.Close()
+	return readLimited(rsp.Body)
 }
 
 // GetIssuer attempts to retrieve the issuer for a certificate, by examining
@@ -104,7 +125,7 @@ func GetIssuer(cert *x509.Certificate, client *http.Client) (*x509.Certificate, 
 		return nil, fmt.Errorf("failed to get issuer from %q: %v", issuerURL, err)
 	}
 	defer rsp.Body.Close()
-	body, err := io.ReadAll(rsp.Body)
+	body, err := readLimited(rsp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read issuer from %q: %v", issuerURL, err)
 	}
